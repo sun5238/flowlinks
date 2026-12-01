@@ -27,6 +27,7 @@ test('all contributed menu commands exist and runtime assets are bundled', () =>
     'assets/flow-graph.svg',
     'assets/flow-graph.png',
     'assets/gutter.svg',
+    'src/elements.js',
     'vendor/web-tree-sitter/tree-sitter.cjs',
     'vendor/web-tree-sitter/tree-sitter.wasm',
     'grammars/tree-sitter-c.wasm',
@@ -63,19 +64,22 @@ test('marketplace publishing has no stored token and excludes local files', () =
 
 test('inline actions remain available in the right-click menu, including both move arrows', () => {
   const menu = manifest.contributes.menus;
-  for (const name of ['moveUp', 'moveDown', 'editNodeNote', 'addMessage', 'deleteNode']) {
+  for (const name of ['moveUp', 'moveDown', 'editNote', 'linkToNode', 'deleteNode']) {
     const actions = menu['view/item/context'].filter(entry => entry.command === `flowlinks.${name}`);
     assert.ok(actions.some(entry => entry.group.startsWith('inline@')), name);
     assert.ok(actions.some(entry => !entry.group.startsWith('inline@')), name);
     assert.ok(actions.every(entry => entry.when.includes('viewItem')), name);
   }
-  assert.ok(menu['view/item/context'].some(entry => entry.command === 'flowlinks.editMessage' && entry.group.startsWith('inline@')));
-  assert.ok(menu['view/item/context'].some(entry => entry.command === 'flowlinks.editMessage' && !entry.group.startsWith('inline@')));
+  assert.ok(menu['view/item/context'].some(entry => entry.command === 'flowlinks.editLinkName' && entry.group.startsWith('inline@')));
+  assert.ok(menu['view/item/context'].some(entry => entry.command === 'flowlinks.editLinkName' && !entry.group.startsWith('inline@')));
   for (const name of ['createGroup', 'selectGroup', 'expandAll', 'addNode']) {
     assert.ok(menu['view/title'].some(entry => entry.command === `flowlinks.${name}`), name);
   }
   for (const name of ['addNode', 'renameGroup', 'setActiveGroup', 'deleteGroup']) {
     assert.ok(menu['view/item/context'].some(entry => entry.command === `flowlinks.${name}` && entry.when.includes('graphGroup')), name);
+  }
+  for (const kind of ['graphGroup', 'graphNode', 'graphLink']) {
+    assert.ok(menu['view/item/context'].some(entry => entry.command === 'flowlinks.editNote' && entry.when.includes(kind)), kind);
   }
   const addNode = manifest.contributes.commands.find(entry => entry.command === 'flowlinks.addNode');
   assert.equal(addNode.title, 'Add Node');
@@ -88,14 +92,14 @@ test('inline actions remain available in the right-click menu, including both mo
   assert.ok(!manifest.contributes.commands.some(entry => entry.command === 'flowlinks.setFlowLabel'));
   assert.ok(manifest.contributes.commands.some(entry => entry.command === 'flowlinks.renameGroup' && entry.title === 'Rename Group'));
   assert.ok(manifest.contributes.commands.some(entry => entry.command === 'flowlinks.editNodeName' && entry.title.includes('Name')));
-  assert.ok(manifest.contributes.commands.some(entry => entry.command === 'flowlinks.editNodeNote' && entry.title.includes('Note')));
+  assert.ok(manifest.contributes.commands.some(entry => entry.command === 'flowlinks.editNote' && entry.title.includes('Note')));
 });
 
-test('message links expose their own inline delete action', () => {
+test('links expose their own inline delete action', () => {
   const menu = manifest.contributes.menus;
-  const command = manifest.contributes.commands.find(entry => entry.command === 'flowlinks.deleteMessage');
-  assert.equal(command.title, 'Delete Message');
+  const command = manifest.contributes.commands.find(entry => entry.command === 'flowlinks.deleteLink');
+  assert.equal(command.title, 'Delete Link');
   const actions = menu['view/item/context'].filter(entry => entry.command === command.command);
-  assert.ok(actions.some(entry => entry.group.startsWith('inline@') && entry.when.includes('graphMessage')));
-  assert.ok(actions.some(entry => !entry.group.startsWith('inline@') && entry.when.includes('graphMessage')));
+  assert.ok(actions.some(entry => entry.group.startsWith('inline@') && entry.when.includes('graphLink')));
+  assert.ok(actions.some(entry => !entry.group.startsWith('inline@') && entry.when.includes('graphLink')));
 });

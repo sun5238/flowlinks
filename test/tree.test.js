@@ -42,7 +42,7 @@ function node(graph, name, line, groupId = graph.data.activeGroupId || graph.add
   return graph.addNode({ uri: 'file:///code/x.rs', line, character: 0, name, groupId }).node;
 }
 
-test('groups own source nodes, calls and message links without a source bookmark of their own', () => {
+test('groups own source nodes, calls and links without a source bookmark of their own', () => {
   const graph = new ReadingGraph();
   const group = graph.addGroup('Request path');
   const root = node(graph, 'entry', 0);
@@ -51,7 +51,7 @@ test('groups own source nodes, calls and message links without a source bookmark
   graph.setNote(child.id, 'first line\nsecond line');
   graph.setNote(root.id, 'overview');
   graph.moveOnto(child.id, root.id);
-  graph.addMessage(child.id, receiver.id, 'JobReady');
+  graph.addLink(child.id, receiver.id, 'JobReady');
   const provider = new GraphTreeProvider(vscode, graph, () => {});
 
   const roots = provider.getChildren();
@@ -117,6 +117,24 @@ test('long notes are previewed without changing node names or full tooltips', ()
   assert.equal(provider.getTreeItem(element).description, undefined);
 });
 
+test('group and link notes share the source note preview and tooltip behavior', () => {
+  const graph = new ReadingGraph();
+  const group = graph.addGroup('Path');
+  const sender = node(graph, 'sender', 0);
+  const receiver = node(graph, 'receiver', 1);
+  const link = graph.addLink(sender.id, receiver.id, 'Spawn worker').link;
+  graph.setNote(group.id, 'group\ncontext');
+  graph.setNote(link.id, 'async\ncontext');
+  const provider = new GraphTreeProvider(vscode, graph, () => {});
+  const groupItem = provider.getTreeItem(provider.groupElement(group.id));
+  const linkItem = provider.getTreeItem(provider.getChildren(provider.nodeElement(sender.id))[0]);
+  assert.equal(groupItem.description, 'group context');
+  assert.deepEqual(groupItem.tooltip.text, ['Path', 'group\ncontext']);
+  assert.equal(linkItem.label, 'receiver: Spawn worker');
+  assert.equal(linkItem.description, 'async context');
+  assert.deepEqual(linkItem.tooltip.text, ['sender', 'receiver', 'project/x.rs:2:1', 'Spawn worker', 'async\ncontext']);
+});
+
 test('rendering a large sibling list does not search siblings for every row', () => {
   const graph = new ReadingGraph();
   graph.addGroup('Main');
@@ -175,13 +193,13 @@ test('only middle siblings expose both arrows and refresh updates their availabi
   assert.match(provider.getTreeItem(provider.nodeElement(first.id)).contextValue, /canMoveUp/);
 });
 
-test('dragging onto a node or group changes ownership, but message rows reject drops', async () => {
+test('dragging onto a node or group changes ownership, but link rows reject drops', async () => {
   const graph = new ReadingGraph();
   const first = graph.addGroup('First');
   const sender = node(graph, 'sender', 0);
   const target = node(graph, 'target', 1);
   const second = graph.addGroup('Second');
-  graph.addMessage(sender.id, target.id, 'ready');
+  graph.addLink(sender.id, target.id, 'ready');
   let saves = 0;
   const provider = new GraphTreeProvider(vscode, graph, async () => { saves++; });
   const transfer = new Map();

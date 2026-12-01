@@ -12,7 +12,7 @@ function mockDocument(lines) {
   return { lineCount: lines.length, lineAt: index => ({ text: lines[index] }) };
 }
 
-test('sibling moves reorder entire subtrees without changing call parents, notes or messages', () => {
+test('sibling moves reorder entire subtrees without changing parents, notes or links', () => {
   const graph = new ReadingGraph();
   const a = add(graph, 'a', 0);
   const b = add(graph, 'b', 1);
@@ -22,7 +22,7 @@ test('sibling moves reorder entire subtrees without changing call parents, notes
   graph.moveOnto(b.id, a.id);
   graph.moveOnto(c.id, a.id);
   graph.moveOnto(d.id, b.id);
-  graph.addMessage(c.id, d.id, 'Ready');
+  graph.addLink(c.id, d.id, 'Ready');
   assert.deepEqual(graph.get(a.id).children, [b.id, c.id]);
   assert.equal(graph.moveUp(c.id), true);
   assert.deepEqual(graph.get(a.id).children, [c.id, b.id]);
@@ -34,7 +34,7 @@ test('sibling moves reorder entire subtrees without changing call parents, notes
   assert.equal(graph.get(c.id).parentId, a.id);
   assert.deepEqual(graph.get(b.id).children, [d.id]);
   assert.equal(graph.get(b.id).note, 'reader note');
-  assert.equal(graph.get(c.id).messages[0].targetId, d.id);
+  assert.equal(graph.getLink(graph.get(c.id).links[0]).targetId, d.id);
   assert.throws(() => graph.moveOnto(a.id, d.id), /descendant/);
   graph.validate();
 });
@@ -69,22 +69,22 @@ test('dragging can make a descendant the top-level parent of the old chain', () 
   graph.validate();
 });
 
-test('parallel messages, rename and deletion preserve other bookmarks', () => {
+test('parallel links, rename and deletion preserve other bookmarks', () => {
   const graph = new ReadingGraph();
   const a = add(graph, 'sender', 0);
   const b = add(graph, 'receiver', 1);
   const c = add(graph, 'child', 2);
   graph.moveOnto(c.id, b.id);
-  const first = graph.addMessage(a.id, b.id, 'Ready');
-  graph.addMessage(a.id, b.id, 'Retry');
-  assert.equal(graph.addMessage(a.id, b.id, 'Ready').added, false);
+  const first = graph.addLink(a.id, b.id, 'Ready');
+  graph.addLink(a.id, b.id, 'Retry');
+  assert.equal(graph.addLink(a.id, b.id, 'Ready').added, false);
   graph.renameNode(b.id, 'renamed');
-  assert.equal(graph.get(a.id).messages[0].targetId, b.id);
-  assert.throws(() => graph.editMessage(a.id, first.message.id, 'Retry'), /already exists/);
+  assert.equal(graph.getLink(graph.get(a.id).links[0]).targetId, b.id);
+  assert.throws(() => graph.editLink(a.id, first.link.id, 'Retry'), /already exists/);
   graph.deleteNode(b.id);
   assert.equal(graph.get(b.id), undefined);
   assert.equal(graph.get(c.id).parentId, b.groupId);
-  assert.deepEqual(graph.get(a.id).messages, []);
+  assert.deepEqual(graph.get(a.id).links, []);
   graph.validate();
 });
 
@@ -152,36 +152,29 @@ test('groups are explicit roots, independent of source nodes', () => {
   assert.equal(graph.get(root.id).note, 'human explanation');
 });
 
-test('legacy roots become groups without losing bookmarks, notes, links or labels', () => {
+test('group, source and link inherit shared notes and restore from one element map', () => {
   const graph = new ReadingGraph();
   const root = add(graph, 'entry', 0);
   const taken = add(graph, 'Request path', 1);
   const child = add(graph, 'send', 2);
   graph.moveOnto(child.id, root.id);
-  graph.addMessage(child.id, taken.id, 'Ready');
+  const link = graph.addLink(child.id, taken.id, 'Ready').link;
+  graph.setNote(root.groupId, 'group note');
   graph.setNote(root.id, 'reader note');
-  const legacy = { version: 1, nodes: graph.snapshot().nodes, roots: [root.id, taken.id] };
-  for (const node of Object.values(legacy.nodes)) delete node.groupId;
-  legacy.nodes[root.id].parentId = null;
-  legacy.nodes[taken.id].parentId = null;
-  legacy.nodes[root.id].flowLabel = 'Request path';
-  legacy.nodes[child.id].flowLabel = 'Request path';
-  legacy.nodes[taken.id].flowLabel = '';
-
-  const restored = new ReadingGraph(legacy);
-  assert.equal(restored.migrated, true);
-  assert.equal(restored.groups().length, 2);
-  assert.equal(restored.groups()[0].name, 'Request path');
-  assert.equal(restored.groups()[1].name, 'Request path (2)');
-  assert.deepEqual(restored.groups()[0].children, [root.id]);
+  graph.setNote(link.id, 'async handoff');
+  const snapshot = graph.snapshot();
+  assert.equal(snapshot.version, 3);
+  assert.equal(Object.keys(snapshot.elements).length, 5);
+  assert.equal(snapshot.elements[link.id].targetId, taken.id);
+  const restored = new ReadingGraph(snapshot);
+  assert.equal(restored.getGroup(root.groupId).note, 'group note');
   assert.equal(restored.get(root.id).name, 'entry');
   assert.equal(restored.get(taken.id).name, 'Request path');
   assert.equal(restored.get(root.id).note, 'reader note');
   assert.deepEqual(restored.get(root.id).children, [child.id]);
-  assert.equal(restored.get(child.id).name, 'Request path (main.rs:3)');
-  assert.equal(restored.get(child.id).messages[0].targetId, taken.id);
-  assert.ok(restored.nodes().every(node => !Object.hasOwn(node, 'flowLabel')));
-  assert.equal(new ReadingGraph(restored.snapshot()).migrated, false);
+  assert.equal(restored.getLink(link.id).note, 'async handoff');
+  assert.equal(restored.getLink(link.id).displayName(restored.get(taken.id)), 'Request path: Ready');
+  assert.throws(() => new ReadingGraph({ version: 2, nodes: {}, groups: {}, groupOrder: [], activeGroupId: null }), /Unsupported/);
   restored.validate();
 });
 
@@ -206,7 +199,7 @@ test('same source bookmark can belong to two groups and moving it updates its wh
   graph.validate();
 });
 
-test('deleting a group removes its full subtree and all incoming message links', () => {
+test('deleting a group removes its full subtree and all incoming links', () => {
   const graph = new ReadingGraph();
   const first = graph.addGroup('First');
   const sender = add(graph, 'sender', 0);
@@ -215,13 +208,13 @@ test('deleting a group removes its full subtree and all incoming message links',
   graph.moveOnto(child.id, sender.id);
   const second = graph.addGroup('Second');
   const receiver = add(graph, 'receiver', 2);
-  graph.addMessage(receiver.id, child.id, 'FromSecond');
-  graph.addMessage(sender.id, receiver.id, 'ToSecond');
+  graph.addLink(receiver.id, child.id, 'FromSecond');
+  graph.addLink(sender.id, receiver.id, 'ToSecond');
   graph.deleteGroup(first.id);
   assert.equal(graph.get(sender.id), undefined);
   assert.equal(graph.get(child.id), undefined);
   assert.equal(graph.hasNodesInUri(sender.uri), true);
-  assert.deepEqual(graph.get(receiver.id).messages, []);
+  assert.deepEqual(graph.get(receiver.id).links, []);
   assert.deepEqual(graph.groups().map(group => group.id), [second.id]);
   assert.equal(graph.data.activeGroupId, second.id);
   graph.deleteGroup(second.id);
@@ -232,17 +225,17 @@ test('deleting a group removes its full subtree and all incoming message links',
 });
 
 test('deep call hierarchy restores without recursive stack overflow', () => {
-  const nodes = {};
+  const elements = { g: { id: 'g', kind: 'group', name: 'Deep', note: '', parentId: null, children: ['n0'] } };
   for (let i = 0; i < 8000; i++) {
     const id = `n${i}`;
-    nodes[id] = {
-      id, uri: 'file:///code/deep.rs', line: i, character: 0,
+    elements[id] = {
+      id, kind: 'node', uri: 'file:///code/deep.rs', line: i, character: 0,
       endLine: i, endCharacter: 0, name: id, note: '',
-      parentId: i === 0 ? null : `n${i - 1}`,
-      children: i === 7999 ? [] : [`n${i + 1}`], messages: [],
+      groupId: 'g', parentId: i === 0 ? 'g' : `n${i - 1}`,
+      children: i === 7999 ? [] : [`n${i + 1}`], links: [],
     };
   }
-  const graph = new ReadingGraph({ version: 1, nodes, roots: ['n0'] });
+  const graph = new ReadingGraph({ version: 3, elements, groupOrder: ['g'], activeGroupId: 'g' });
   assert.equal(graph.nodes().length, 8000);
   assert.equal(graph.get('n7999').parentId, 'n7998');
   assert.equal(graph.get('n0').parentId, graph.groups()[0].id);

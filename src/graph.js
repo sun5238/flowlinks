@@ -1,5 +1,6 @@
 const { randomUUID } = require('node:crypto');
 const path = require('node:path');
+const { GroupElement, SourceElement, LinkElement, restoreElement } = require('./elements');
 
 function normalizeName(value) {
   return String(value || '').replace(/\s+/g, ' ').trim().slice(0, 72) || 'Bookmark';
@@ -18,143 +19,114 @@ function sourceContext(uri, line) {
 class ReadingGraph {
   constructor(saved) {
     this.data = saved === undefined
-      ? { version: 2, nodes: {}, groups: {}, groupOrder: [], activeGroupId: null }
+      ? { version: 3, elements: {}, groupOrder: [], activeGroupId: null }
       : structuredClone(saved);
-    this.migrated = this.data?.version === 1;
-    if (this.migrated) {
-      this.validateLegacy();
-      this.migrateLegacy();
-    }
     this.validate();
+    const nodes = {};
+    const groups = {};
+    for (const [id, data] of Object.entries(this.data.elements)) {
+      const element = restoreElement(data);
+      this.data.elements[id] = element;
+      if (element.kind === 'node') nodes[id] = element;
+      if (element.kind === 'group') groups[id] = element;
+    }
+    Object.defineProperties(this.data, {
+      nodes: { value: nodes },
+      groups: { value: groups },
+    });
     this.byUri = new Map();
     this.nameKeys = new Set();
+    this.elementVersions = new Map();
+    for (const id of Object.keys(this.data.elements)) this.elementVersions.set(id, 0);
     for (const node of Object.values(this.data.nodes)) this.indexNode(node);
   }
 
-  validateLegacy() {
-    const { version, nodes, roots } = this.data || {};
-    if (version !== 1 || !nodes || typeof nodes !== 'object' || !Array.isArray(roots)) {
-      throw new Error('Unsupported or damaged reading graph');
-    }
-
-    const visited = new Set();
-    const pending = roots.map(id => ({ id, parentId: null }));
-    while (pending.length > 0) {
-      const { id, parentId } = pending.pop();
-      const node = nodes[id];
-      if (!node || visited.has(id) || node.id !== id || node.parentId !== parentId ||
-          typeof node.uri !== 'string' || typeof node.name !== 'string' ||
-          !Array.isArray(node.children) || !Array.isArray(node.messages)) {
-        throw new Error('Invalid reading graph hierarchy');
-      }
-      visited.add(id);
-      for (const childId of node.children) pending.push({ id: childId, parentId: id });
-    }
-    if (visited.size !== Object.keys(nodes).length) throw new Error('Disconnected reading graph node');
-    const names = new Set();
-    for (const node of Object.values(nodes)) {
-      const name = node.name.toLocaleLowerCase();
-      if (names.has(name)) throw new Error('Duplicate reading graph node name');
-      names.add(name);
-      for (const message of node.messages) {
-        if (!nodes[message.targetId]) throw new Error('Missing message receiver');
-      }
-    }
-  }
-
-  migrateLegacy() {
-    const { nodes, roots } = this.data;
-    const groups = {};
-    const groupOrder = [];
-    const groupNames = new Set();
-    const nodeNames = new Set(Object.values(nodes).map(node => node.name.toLocaleLowerCase()));
-    for (const rootId of roots) {
-      const root = nodes[rootId];
-      const base = normalizeName(typeof root.flowLabel === 'string' && root.flowLabel.trim() ? root.flowLabel : root.name);
-      let name = base;
-      for (let index = 2; groupNames.has(name.toLocaleLowerCase()); index++) {
-        const suffix = ` (${index})`;
-        name = `${base.slice(0, 72 - suffix.length)}${suffix}`;
-      }
-      groupNames.add(name.toLocaleLowerCase());
-      const id = randomUUID();
-      groups[id] = { id, name, children: [rootId] };
-      groupOrder.push(id);
-      root.parentId = id;
-      const pending = [rootId];
-      while (pending.length) {
-        const node = nodes[pending.pop()];
-        node.groupId = id;
-        if (node.id !== rootId && typeof node.flowLabel === 'string' && node.flowLabel.trim()) {
-          const proposed = normalizeName(node.flowLabel);
-          nodeNames.delete(node.name.toLocaleLowerCase());
-          let name = proposed;
-          if (nodeNames.has(name.toLocaleLowerCase())) {
-            const context = ` (${sourceContext(node.uri, node.line).slice(0, 32)})`;
-            name = `${proposed.slice(0, 72 - context.length)}${context}`;
-            for (let index = 2; nodeNames.has(name.toLocaleLowerCase()); index++) {
-              const suffix = ` (${sourceContext(node.uri, node.line).slice(0, 24)}) #${index}`;
-              name = `${proposed.slice(0, Math.max(1, 72 - suffix.length))}${suffix}`;
-            }
-          }
-          node.name = name;
-          nodeNames.add(name.toLocaleLowerCase());
-        }
-        delete node.flowLabel;
-        pending.push(...node.children);
-      }
-    }
-    this.data = { version: 2, nodes, groups, groupOrder, activeGroupId: groupOrder[0] || null };
-  }
-
   validate() {
-    const { version, nodes, groups, groupOrder, activeGroupId } = this.data || {};
-    if (version !== 2 || !nodes || typeof nodes !== 'object' ||
-        !groups || typeof groups !== 'object' || !Array.isArray(groupOrder) ||
-        groupOrder.length !== Object.keys(groups).length ||
-        (groupOrder.length === 0 ? activeGroupId !== null : !groups[activeGroupId])) {
+    const { version, elements, groupOrder, activeGroupId } = this.data || {};
+    if (version !== 3 || !elements || typeof elements !== 'object' || !Array.isArray(groupOrder) ||
+        (groupOrder.length === 0 ? activeGroupId !== null : !elements[activeGroupId] || elements[activeGroupId].kind !== 'group')) {
       throw new Error('Unsupported or damaged FlowLinks data');
     }
-
-    const visited = new Set();
+    const seen = new Set();
     const groupNames = new Set();
+    const nodeNames = new Set();
     const pending = [];
     for (const id of groupOrder) {
-      const group = groups[id];
-      if (!group || group.id !== id || typeof group.name !== 'string' || !group.name.trim() ||
-          !Array.isArray(group.children) || groupNames.has(group.name.toLocaleLowerCase())) {
+      const group = elements[id];
+      if (!group || group.kind !== 'group' || group.id !== id || group.parentId !== null ||
+          typeof group.name !== 'string' || !group.name.trim() || typeof group.note !== 'string' ||
+          !Array.isArray(group.children) || groupNames.has(group.name.toLocaleLowerCase()) || seen.has(id)) {
         throw new Error('Invalid FlowLinks group');
       }
+      seen.add(id);
       groupNames.add(group.name.toLocaleLowerCase());
       for (const childId of group.children) pending.push({ id: childId, parentId: id, groupId: id });
     }
     while (pending.length) {
       const { id, parentId, groupId } = pending.pop();
-      const node = nodes[id];
-      if (!node || visited.has(id) || node.id !== id || node.parentId !== parentId || node.groupId !== groupId ||
-          typeof node.uri !== 'string' || typeof node.name !== 'string' ||
-          !Array.isArray(node.children) || !Array.isArray(node.messages)) {
+      const node = elements[id];
+      if (!node || node.kind !== 'node' || node.id !== id || seen.has(id) ||
+          node.parentId !== parentId || node.groupId !== groupId || typeof node.name !== 'string' ||
+          typeof node.uri !== 'string' || typeof node.note !== 'string' ||
+          !Array.isArray(node.children) || !Array.isArray(node.links) ||
+          nodeNames.has(node.name.toLocaleLowerCase())) {
         throw new Error('Invalid FlowLinks node hierarchy');
       }
-      visited.add(id);
+      seen.add(id);
+      nodeNames.add(node.name.toLocaleLowerCase());
       for (const childId of node.children) pending.push({ id: childId, parentId: id, groupId });
-    }
-    if (visited.size !== Object.keys(nodes).length) throw new Error('Disconnected FlowLinks node');
-    const names = new Set();
-    for (const node of Object.values(nodes)) {
-      const name = node.name.toLocaleLowerCase();
-      if (names.has(name)) throw new Error('Duplicate FlowLinks node name');
-      names.add(name);
-      for (const message of node.messages) {
-        if (!nodes[message.targetId]) throw new Error('Missing message receiver');
+      for (const linkId of node.links) {
+        const link = elements[linkId];
+        if (!link || link.kind !== 'link' || link.id !== linkId || seen.has(linkId) ||
+            link.parentId !== id || typeof link.name !== 'string' || typeof link.note !== 'string' ||
+            !Array.isArray(link.children) || link.children.length ||
+            !elements[link.targetId] || elements[link.targetId].kind !== 'node') {
+          throw new Error('Invalid FlowLinks link');
+        }
+        seen.add(linkId);
       }
     }
+    if (seen.size !== Object.keys(elements).length) throw new Error('Disconnected FlowLinks element');
   }
 
   indexNode(node) {
     if (!this.byUri.has(node.uri)) this.byUri.set(node.uri, new Set());
     this.byUri.get(node.uri).add(node);
     this.nameKeys.add(node.name.toLocaleLowerCase());
+    this.elementVersions.set(node.id, 0);
+  }
+
+  touchElement(element) {
+    this.elementVersions.set(element.id, this.elementVersions.get(element.id) + 1);
+  }
+
+  addElement(element) {
+    this.data.elements[element.id] = element;
+    this.elementVersions.set(element.id, 0);
+    if (element.kind === 'group') this.data.groups[element.id] = element;
+    if (element.kind === 'node') {
+      this.data.nodes[element.id] = element;
+      this.indexNode(element);
+    }
+    return element;
+  }
+
+  removeElement(id) {
+    delete this.data.elements[id];
+    this.elementVersions.delete(id);
+  }
+
+  getElement(id) {
+    return this.data.elements[id];
+  }
+
+  getLink(id) {
+    const element = this.getElement(id);
+    return element?.kind === 'link' ? element : undefined;
+  }
+
+  linksFrom(nodeId) {
+    return this.requireNode(nodeId).links.map(id => this.getLink(id));
   }
 
   nodesForUri(uri) {
@@ -193,8 +165,7 @@ class ReadingGraph {
       throw new Error('A distinct group name is required');
     }
     const id = randomUUID();
-    const group = { id, name: clean, children: [] };
-    this.data.groups[id] = group;
+    const group = this.addElement(new GroupElement({ id, name: clean }));
     this.data.groupOrder.push(id);
     this.data.activeGroupId = id;
     return group;
@@ -207,6 +178,7 @@ class ReadingGraph {
       throw new Error('A distinct group name is required');
     }
     group.name = clean;
+    this.touchElement(group);
   }
 
   setActiveGroup(id) {
@@ -229,11 +201,22 @@ class ReadingGraph {
       indexed.delete(node);
       if (indexed.size === 0) this.byUri.delete(node.uri);
       this.nameKeys.delete(node.name.toLocaleLowerCase());
+      for (const linkId of node.links) this.removeElement(linkId);
+      this.removeElement(nodeId);
       delete this.data.nodes[nodeId];
     }
     for (const node of this.nodes()) {
-      node.messages = node.messages.filter(message => !deleted.has(message.targetId));
+      const links = node.links.filter(linkId => {
+        if (!deleted.has(this.getLink(linkId).targetId)) return true;
+        this.removeElement(linkId);
+        return false;
+      });
+      if (links.length !== node.links.length) {
+        node.links = links;
+        this.touchElement(node);
+      }
     }
+    this.removeElement(id);
     delete this.data.groups[id];
     this.data.groupOrder.splice(this.data.groupOrder.indexOf(id), 1);
     if (this.data.activeGroupId === id) this.data.activeGroupId = this.data.groupOrder.at(-1) || null;
@@ -273,7 +256,7 @@ class ReadingGraph {
     const existing = this.findAt(uri, line, character, groupId);
     if (existing) return { node: existing, added: false };
     const id = randomUUID();
-    const node = {
+    const node = this.addElement(new SourceElement({
       id,
       uri,
       line,
@@ -281,15 +264,11 @@ class ReadingGraph {
       endLine,
       endCharacter,
       name: this.uniqueName(name, sourceContext(uri, line)),
-      note: '',
       groupId,
       parentId: groupId,
-      children: [],
-      messages: [],
-    };
-    this.data.nodes[id] = node;
+    }));
     group.children.push(id);
-    this.indexNode(node);
+    this.touchElement(group);
     return { node, added: true };
   }
 
@@ -302,10 +281,14 @@ class ReadingGraph {
     this.nameKeys.delete(node.name.toLocaleLowerCase());
     node.name = next;
     this.nameKeys.add(next.toLocaleLowerCase());
+    this.touchElement(node);
   }
 
   setNote(id, note) {
-    this.requireNode(id).note = note;
+    const element = this.getElement(id);
+    if (!element) throw new Error('Element no longer exists');
+    element.setNote(note);
+    this.touchElement(element);
   }
 
   updatePosition(id, start, end) {
@@ -314,6 +297,7 @@ class ReadingGraph {
     node.character = start.character;
     node.endLine = end.line;
     node.endCharacter = end.character;
+    this.touchElement(node);
   }
 
   requireNode(id) {
@@ -327,8 +311,10 @@ class ReadingGraph {
     const siblings = this.siblings(node.parentId);
     const index = siblings.indexOf(id);
     if (index < 0) throw new Error('Node is missing from its parent');
+    const parent = this.getElement(node.parentId);
     siblings.splice(index, 1);
     node.parentId = null;
+    this.touchElement(parent);
     return index;
   }
 
@@ -358,11 +344,14 @@ class ReadingGraph {
     this.detach(id);
     node.parentId = parentId;
     (parent || group).children.push(id);
+    this.touchElement(node);
+    this.touchElement(parent || group);
     if (node.groupId !== targetGroupId) {
       const pending = [id];
       while (pending.length) {
         const current = this.requireNode(pending.pop());
         current.groupId = targetGroupId;
+        this.touchElement(current);
         pending.push(...current.children);
       }
     }
@@ -375,6 +364,7 @@ class ReadingGraph {
     const index = siblings.indexOf(id);
     if (index <= 0) return false;
     [siblings[index - 1], siblings[index]] = [siblings[index], siblings[index - 1]];
+    this.touchElement(this.getElement(node.parentId));
     return true;
   }
 
@@ -384,6 +374,7 @@ class ReadingGraph {
     const index = siblings.indexOf(id);
     if (index < 0 || index >= siblings.length - 1) return false;
     [siblings[index], siblings[index + 1]] = [siblings[index + 1], siblings[index]];
+    this.touchElement(this.getElement(node.parentId));
     return true;
   }
 
@@ -391,49 +382,70 @@ class ReadingGraph {
     const node = this.requireNode(id);
     const parentId = node.parentId;
     const index = this.detach(id);
-    for (const childId of node.children) this.get(childId).parentId = parentId;
+    for (const childId of node.children) {
+      const child = this.get(childId);
+      child.parentId = parentId;
+      this.touchElement(child);
+    }
     this.siblings(parentId).splice(index, 0, ...node.children);
+    this.touchElement(this.getElement(parentId));
+    for (const linkId of node.links) this.removeElement(linkId);
+    this.removeElement(id);
     delete this.data.nodes[id];
     const indexed = this.byUri.get(node.uri);
     indexed.delete(node);
     if (indexed.size === 0) this.byUri.delete(node.uri);
     this.nameKeys.delete(node.name.toLocaleLowerCase());
     for (const survivor of this.nodes()) {
-      survivor.messages = survivor.messages.filter(message => message.targetId !== id);
+      const links = survivor.links.filter(linkId => {
+        if (this.getLink(linkId).targetId !== id) return true;
+        this.removeElement(linkId);
+        return false;
+      });
+      if (links.length !== survivor.links.length) {
+        survivor.links = links;
+        this.touchElement(survivor);
+      }
     }
   }
 
-  addMessage(senderId, targetId, label = '') {
+  addLink(senderId, targetId, name = '') {
     const sender = this.requireNode(senderId);
     this.requireNode(targetId);
-    const clean = label.trim();
-    const existing = sender.messages.find(message => message.targetId === targetId && message.label === clean);
-    if (existing) return { message: existing, added: false };
-    const message = { id: randomUUID(), targetId, label: clean };
-    sender.messages.push(message);
-    return { message, added: true };
+    const clean = name.trim();
+    const existing = this.linksFrom(senderId).find(link => link.targetId === targetId && link.name === clean);
+    if (existing) return { link: existing, added: false };
+    const link = this.addElement(new LinkElement({ id: randomUUID(), parentId: senderId, targetId, name: clean }));
+    sender.links.push(link.id);
+    this.touchElement(sender);
+    return { link, added: true };
   }
 
-  requireMessage(senderId, messageId) {
-    const message = this.requireNode(senderId).messages.find(entry => entry.id === messageId);
-    if (!message) throw new Error('Message no longer exists');
-    return message;
-  }
-
-  editMessage(senderId, messageId, label) {
-    const sender = this.requireNode(senderId);
-    const message = this.requireMessage(senderId, messageId);
-    const clean = label.trim();
-    if (sender.messages.some(entry => entry !== message && entry.targetId === message.targetId && entry.label === clean)) {
-      throw new Error('That message reference already exists');
+  requireLink(senderId, linkId) {
+    const link = this.getLink(linkId);
+    if (!link || link.parentId !== senderId || !this.requireNode(senderId).links.includes(linkId)) {
+      throw new Error('Link no longer exists');
     }
-    message.label = clean;
+    return link;
   }
 
-  deleteMessage(senderId, messageId) {
-    this.requireMessage(senderId, messageId);
+  editLink(senderId, linkId, name) {
     const sender = this.requireNode(senderId);
-    sender.messages = sender.messages.filter(entry => entry.id !== messageId);
+    const link = this.requireLink(senderId, linkId);
+    const clean = name.trim();
+    if (this.linksFrom(senderId).some(entry => entry !== link && entry.targetId === link.targetId && entry.name === clean)) {
+      throw new Error('That link already exists');
+    }
+    link.name = clean;
+    this.touchElement(link);
+  }
+
+  deleteLink(senderId, linkId) {
+    this.requireLink(senderId, linkId);
+    const sender = this.requireNode(senderId);
+    sender.links = sender.links.filter(id => id !== linkId);
+    this.touchElement(sender);
+    this.removeElement(linkId);
   }
 }
 

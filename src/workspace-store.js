@@ -5,6 +5,10 @@ const { ReadingGraph } = require('./graph');
 
 const FILE_NAME = 'flowlinks.json';
 
+function formatAt(value, indentation) {
+  return JSON.stringify(value, null, 2).replace(/\n/g, `\n${' '.repeat(indentation)}`);
+}
+
 class WorkspaceStore {
   constructor(vscode, folder) {
     this.vscode = vscode;
@@ -12,6 +16,8 @@ class WorkspaceStore {
     this.directory = path.join(folder.uri.fsPath, '.vscode');
     this.file = path.join(this.directory, FILE_NAME);
     this.base = null;
+    this.cachedGraph = null;
+    this.elementJson = new Map();
   }
 
   static forWorkspace(vscode) {
@@ -31,11 +37,12 @@ class WorkspaceStore {
 
   decode(raw) {
     const saved = JSON.parse(raw);
-    if (saved.format !== 'flowlinks-workspace-v1' || !saved.graph?.nodes) {
+    if (saved.format !== 'flowlinks-workspace-v1' || saved.graph?.version !== 3 || !saved.graph.elements) {
       throw new Error('Unsupported or damaged shared FlowLinks data');
     }
     const graph = structuredClone(saved.graph);
-    for (const node of Object.values(graph.nodes)) {
+    const nodes = Object.values(graph.elements).filter(element => element.kind === 'node');
+    for (const node of nodes) {
       if (node.uri && typeof node.uri === 'object') {
         const relative = node.uri.relativePath;
         if (typeof relative !== 'string' || !relative || path.isAbsolute(relative) || relative.split('/').includes('..') ||
@@ -48,28 +55,61 @@ class WorkspaceStore {
     return new ReadingGraph(graph).snapshot();
   }
 
-  encode(snapshot) {
-    const nodes = {};
-    for (const [id, node] of Object.entries(snapshot.nodes)) {
-      const uri = this.vscode.Uri.parse(node.uri);
-      if (uri.scheme === 'file') {
-        const relative = path.relative(this.folder.uri.fsPath, uri.fsPath);
-        if (relative && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`)) {
-          nodes[id] = { ...node, uri: { relativePath: relative.split(path.sep).join('/') } };
-          continue;
-        }
+  encodeElement(node) {
+    if (node.kind !== 'node') return node;
+    const uri = this.vscode.Uri.parse(node.uri);
+    if (uri.scheme === 'file') {
+      const relative = path.relative(this.folder.uri.fsPath, uri.fsPath);
+      if (relative && !path.isAbsolute(relative) && relative !== '..' && !relative.startsWith(`..${path.sep}`)) {
+        return { ...node, uri: { relativePath: relative.split(path.sep).join('/') } };
       }
-      nodes[id] = node;
     }
-    const graph = { ...snapshot, nodes };
+    return node;
+  }
+
+  encode(snapshot) {
+    const elements = {};
+    for (const [id, element] of Object.entries(snapshot.elements)) elements[id] = this.encodeElement(element);
+    const graph = { ...snapshot, elements };
     return `${JSON.stringify({ format: 'flowlinks-workspace-v1', graph }, null, 2)}\n`;
   }
 
-  async load(fallback) {
+  encodeGraph(graph) {
+    if (this.cachedGraph !== graph) {
+      this.cachedGraph = graph;
+      this.elementJson.clear();
+    }
+    const { data } = graph;
+    const entries = [];
+    for (const [id, element] of Object.entries(data.elements)) {
+      const version = graph.elementVersions.get(id);
+      let cached = this.elementJson.get(id);
+      if (!cached || cached.version !== version) {
+        cached = { version, text: `      ${JSON.stringify(id)}: ${formatAt(this.encodeElement(element), 6)}` };
+        this.elementJson.set(id, cached);
+      }
+      entries.push(cached.text);
+    }
+    for (const id of this.elementJson.keys()) {
+      if (!Object.hasOwn(data.elements, id)) this.elementJson.delete(id);
+    }
+    const elementEntries = entries.length ? `\n${entries.join(',\n')}\n    ` : '';
+    return `{
+  "format": "flowlinks-workspace-v1",
+  "graph": {
+    "version": ${JSON.stringify(data.version)},
+    "elements": {${elementEntries}},
+    "groupOrder": ${formatAt(data.groupOrder, 4)},
+    "activeGroupId": ${JSON.stringify(data.activeGroupId)}
+  }
+}\n`;
+  }
+
+  async load() {
     const raw = await this.readRaw();
     if (raw === null) {
       this.base = null;
-      return fallback;
+      return undefined;
     }
     const snapshot = this.decode(raw);
     this.base = raw;
@@ -97,17 +137,13 @@ class WorkspaceStore {
   }
 
   async save(snapshot) {
-    await fs.mkdir(this.directory, { recursive: true });
-    const serialized = this.encode(snapshot);
-    await this.atomicWrite(this.file, serialized);
-    this.base = serialized;
+    return this.saveEncoded(this.encode(snapshot));
   }
 
-  async backUpLegacy(snapshot) {
+  async saveEncoded(serialized) {
     await fs.mkdir(this.directory, { recursive: true });
-    const backup = path.join(this.directory, `flowlinks.legacy-${randomUUID()}.json`);
-    await this.atomicWrite(backup, this.encode(snapshot));
-    return backup;
+    await this.atomicWrite(this.file, serialized);
+    this.base = serialized;
   }
 
   watch(onChange) {

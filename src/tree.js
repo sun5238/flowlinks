@@ -60,11 +60,14 @@ class GraphTreeProvider {
     tip.appendText(node.name);
     tip.appendMarkdown('**\n\n$(file-code) ');
     tip.appendText(this.sourceLocation(node));
-    if (node.note) {
-      tip.appendMarkdown('\n\n---\n\n**Note**\n\n');
-      tip.appendText(node.note);
-    }
+    this.appendNote(tip, node);
     return tip;
+  }
+
+  appendNote(tip, element) {
+    if (!element.note) return;
+    tip.appendMarkdown('\n\n---\n\n**Note**\n\n');
+    tip.appendText(element.note);
   }
 
   getTreeItem(element) {
@@ -77,49 +80,54 @@ class GraphTreeProvider {
       item.contextValue = `graphGroup|${graph.data.activeGroupId === element.groupId ? 'activeGroup' : 'inactiveGroup'}`;
       item.iconPath = new vscode.ThemeIcon(graph.data.activeGroupId === element.groupId ? 'folder-opened' : 'folder');
       if (group) {
+        const preview = notePreview(group.note);
+        if (preview) item.description = preview;
         const tip = new vscode.MarkdownString();
         tip.appendMarkdown(graph.data.activeGroupId === group.id ? '**Active group**\n\n' : '**Group**\n\n');
         tip.appendText(group.name);
+        this.appendNote(tip, group);
         item.tooltip = tip;
       }
       return item;
     }
-    if (element.kind === 'message') {
-      const sender = graph.get(element.senderId);
-      const message = sender?.messages.find(entry => entry.id === element.messageId);
-      const receiver = message && graph.get(message.targetId);
+    if (element.kind === 'link') {
+      const link = graph.getLink(element.linkId);
+      const sender = link && graph.get(link.parentId);
+      const receiver = link && graph.get(link.targetId);
       const label = receiver
-        ? `${receiver.name}${message.label ? `: ${message.label}` : ''}`
-        : 'Message';
+        ? link.displayName(receiver) : 'Link';
       const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.None);
-      item.id = `message:${element.senderId}:${element.messageId}`;
-      item.contextValue = 'graphMessage';
+      item.id = `link:${element.linkId}`;
+      item.contextValue = 'graphLink';
       item.iconPath = new vscode.ThemeIcon('link');
-      if (message && receiver) {
+      if (link && receiver) {
+        const preview = notePreview(link.note);
+        if (preview) item.description = preview;
         const tip = new vscode.MarkdownString();
         tip.supportThemeIcons = true;
-        tip.appendMarkdown('**Message**\n\n');
+        tip.appendMarkdown('**Link**\n\n');
         tip.appendText(sender.name);
         tip.appendMarkdown(' $(arrow-right) ');
         tip.appendText(receiver.name);
         tip.appendMarkdown('\n\n$(file-code) ');
         tip.appendText(this.sourceLocation(receiver));
-        if (message.label) {
-          tip.appendMarkdown('\n\n**Label**  \n');
-          tip.appendText(message.label);
+        if (link.name) {
+          tip.appendMarkdown('\n\n**Action**  \n');
+          tip.appendText(link.name);
         }
+        this.appendNote(tip, link);
         item.tooltip = tip;
         item.command = {
           command: 'flowlinks.revealReceiver',
           title: 'Reveal Receiver',
-          arguments: [message.targetId],
+          arguments: [link.targetId],
         };
       }
       return item;
     }
 
     const node = graph.get(element.nodeId);
-    const expandable = node && (node.children.length > 0 || node.messages.length > 0);
+    const expandable = node && (node.children.length > 0 || node.links.length > 0);
     const item = new vscode.TreeItem(
       node?.name || 'Removed node',
       expandable ? vscode.TreeItemCollapsibleState.Collapsed : vscode.TreeItemCollapsibleState.None
@@ -147,7 +155,7 @@ class GraphTreeProvider {
 
   getChildren(element) {
     if (!element) return this.graph.data.groupOrder.map(id => this.groupElement(id));
-    if (element.kind === 'message') return [];
+    if (element.kind === 'link') return [];
     if (element.kind === 'group') {
       return (this.graph.getGroup(element.groupId)?.children || []).map(id => this.nodeElement(id));
     }
@@ -155,13 +163,13 @@ class GraphTreeProvider {
     if (!node) return [];
     return [
       ...node.children.map(id => this.nodeElement(id)),
-      ...node.messages.map(message => ({ kind: 'message', senderId: node.id, messageId: message.id })),
+      ...node.links.map(linkId => ({ kind: 'link', senderId: node.id, linkId })),
     ];
   }
 
   getParent(element) {
     if (element.kind === 'group') return undefined;
-    if (element.kind === 'message') return this.nodeElement(element.senderId);
+    if (element.kind === 'link') return this.nodeElement(this.graph.getLink(element.linkId)?.parentId || element.senderId);
     const node = this.graph.get(element.nodeId);
     if (!node) return undefined;
     return this.graph.getGroup(node.parentId)

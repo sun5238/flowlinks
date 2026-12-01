@@ -28,6 +28,7 @@ FILES = (
     "third_party/web-tree-sitter-LICENSE",
     "src/anchor.js",
     "src/decorations.js",
+    "src/elements.js",
     "src/extension.js",
     "src/graph.js",
     "src/naming.js",

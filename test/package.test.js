@@ -10,6 +10,7 @@ test('packager uses an allowlist and no subprocess', () => {
   const source = readFileSync(script, 'utf8');
   assert.match(source, /FILES = \(/);
   assert.match(source, /"LICENSE\.md"/);
+  assert.match(source, /"src\/elements\.js"/);
   assert.match(source, /zipfile\.ZipFile/);
   assert.doesNotMatch(source, /subprocess|bookmark-flow\/|code-flow\//);
 });

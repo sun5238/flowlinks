@@ -9,7 +9,6 @@ const { encodeNote, decodeNote } = require('./note-text');
 const { GraphPersistence } = require('./persistence');
 const { WorkspaceStore } = require('./workspace-store');
 
-const STORAGE_KEY = 'flowlinks.state.v1';
 let persistence;
 
 function itemNodeId(argument) {
@@ -56,18 +55,12 @@ async function resolveStaticName(namer, document, point) {
 async function activate(context) {
   let graph;
   const store = WorkspaceStore.forWorkspace(vscode);
+  if (!store) {
+    await vscode.window.showErrorMessage('FlowLinks requires a single local folder to store its data.');
+    return;
+  }
   try {
-    const legacy = context.workspaceState.get(STORAGE_KEY);
-    graph = new ReadingGraph(store ? await store.load(legacy) : legacy);
-    if (store && legacy !== undefined) {
-      if (store.base === null) {
-        await store.save(graph.snapshot());
-      } else {
-        const backup = await store.backUpLegacy(new ReadingGraph(legacy).snapshot());
-        void vscode.window.showWarningMessage(`FlowLinks found separate old data in this VS Code environment. It was saved to ${backup} for manual review; the shared workspace data takes precedence.`);
-      }
-      await context.workspaceState.update(STORAGE_KEY, undefined);
-    }
+    graph = new ReadingGraph(await store.load());
   } catch (error) {
     await vscode.window.showErrorMessage(`FlowLinks could not load its saved data; nothing was changed: ${error.message}`);
     return;
@@ -78,8 +71,8 @@ async function activate(context) {
   let lastSaveErrorAt = 0;
   let clearing = false;
   persistence = new GraphPersistence(
-    () => graph.snapshot(),
-    state => store ? store.save(state) : context.workspaceState.update(STORAGE_KEY, state),
+    () => store.encodeGraph(graph),
+    state => store.saveEncoded(state),
     error => {
       const now = Date.now();
       if (now - lastSaveErrorAt >= 10_000) {
@@ -111,7 +104,7 @@ async function activate(context) {
   let pendingSync = Promise.resolve();
   function syncFromDisk() {
     const next = pendingSync.catch(() => {}).then(async () => {
-      if (!store || clearing || persistence.dirty || persistence.writing) return;
+      if (clearing || persistence.dirty || persistence.writing) return;
       const snapshot = await store.refresh();
       if (snapshot === undefined) return;
       graph = new ReadingGraph(snapshot);
@@ -124,20 +117,16 @@ async function activate(context) {
     return next;
   }
 
-  if (store) {
-    context.subscriptions.push(store.watch(() => {
-      void syncFromDisk().catch(error => vscode.window.showErrorMessage(`FlowLinks could not reload shared data: ${error.message}`));
-    }));
-  }
+  context.subscriptions.push(store.watch(() => {
+    void syncFromDisk().catch(error => vscode.window.showErrorMessage(`FlowLinks could not reload shared data: ${error.message}`));
+  }));
 
   function register(command, handler) {
     context.subscriptions.push(vscode.commands.registerCommand(command, async (...args) => {
       if (clearing) return undefined;
       try {
-        if (store) {
-          await persistence.flush();
-          await syncFromDisk();
-        }
+        await persistence.flush();
+        await syncFromDisk();
         return await handler(...args);
       } catch (error) {
         await vscode.window.showErrorMessage(`FlowLinks: ${error.message}`);
@@ -227,7 +216,7 @@ async function activate(context) {
     const count = graph.nodes().filter(node => node.groupId === group.id).length;
     const choice = await vscode.window.showWarningMessage(
       `Delete group "${group.name}" and its ${count} node${count === 1 ? '' : 's'}?`,
-      { modal: true, detail: 'This permanently removes those bookmarks, notes, and message links. Source files are not changed.' },
+      { modal: true, detail: 'This permanently removes those bookmarks, notes, and links. Source files are not changed.' },
       'Delete Group'
     );
     if (choice !== 'Delete Group') return;
@@ -277,7 +266,7 @@ async function activate(context) {
   });
 
   register('flowlinks.expandAll', async () => {
-    const branches = graph.groups().length + graph.nodes().filter(node => node.children.length || node.messages.length).length;
+    const branches = graph.groups().length + graph.nodes().filter(node => node.children.length || node.links.length).length;
     if (branches > 400) {
       const choice = await vscode.window.showWarningMessage(
         `Expand ${branches} branches? This may take a while.`, { modal: true }, 'Expand All'
@@ -290,8 +279,8 @@ async function activate(context) {
       while (pending.length) {
         if (token.isCancellationRequested) return;
         const element = pending.pop();
-        const children = provider.getChildren(element).filter(child => child.kind !== 'message');
-        if (children.length || (element.kind === 'node' && graph.get(element.nodeId)?.messages.length)) {
+        const children = provider.getChildren(element).filter(child => child.kind !== 'link');
+        if (children.length || (element.kind === 'node' && graph.get(element.nodeId)?.links.length)) {
           await view.reveal(element, { expand: true });
         }
         for (const child of children.reverse()) pending.push(child);
@@ -346,20 +335,20 @@ async function activate(context) {
   register('flowlinks.editNodeName', editNodeName);
   register('flowlinks.renameNode', editNodeName);
 
-  async function editNodeNote(argument) {
-    const node = graph.get(itemNodeId(argument));
-    if (!node) return;
+  register('flowlinks.editNote', async argument => {
+    const id = argument?.kind === 'group' ? argument.groupId
+      : argument?.kind === 'link' ? argument.linkId : itemNodeId(argument);
+    const element = graph.getElement(id);
+    if (!element) return;
     const input = await vscode.window.showInputBox({
-      title: `Edit Node Note: ${node.name}`,
-      value: encodeNote(node.note),
+      title: `Edit Note: ${element.name || graph.get(element.targetId)?.name || 'Link'}`,
+      value: encodeNote(element.note),
       prompt: 'Use \\n for a new line, \\\\ for a literal backslash.',
     });
     if (input === undefined) return;
-    graph.setNote(node.id, decodeNote(input));
+    graph.setNote(element.id, decodeNote(input));
     await changed();
-  }
-  register('flowlinks.editNodeNote', editNodeNote);
-  register('flowlinks.editNote', editNodeNote);
+  });
 
   register('flowlinks.deleteNode', async argument => {
     let id = itemNodeId(argument);
@@ -398,44 +387,44 @@ async function activate(context) {
     }
   });
 
-  register('flowlinks.addMessage', async argument => {
+  register('flowlinks.linkToNode', async argument => {
     const sender = graph.get(itemNodeId(argument));
     if (!sender) return;
     if (graph.nodes().length < 2) {
-      await vscode.window.showInformationMessage('Add a receiving node before creating a message.');
+      await vscode.window.showInformationMessage('Add another node before creating a link.');
       return;
     }
     const target = await vscode.window.showQuickPick(
       graph.nodes().filter(node => node.id !== sender.id)
         .sort((a, b) => a.name.localeCompare(b.name))
         .map(node => ({ label: node.name, description: `${graph.getGroup(node.groupId).name} / ${displayLocation(node)}`, id: node.id })),
-      { title: `Receiver for ${sender.name}`, matchOnDescription: true }
+      { title: `Link ${sender.name} to`, matchOnDescription: true }
     );
     if (!target) return;
-    const label = await vscode.window.showInputBox({ title: 'Message Label', placeHolder: 'Optional' });
-    if (label === undefined) return;
-    const { added } = graph.addMessage(sender.id, target.id, label);
+    const name = await vscode.window.showInputBox({ title: 'Action Name', placeHolder: 'Optional' });
+    if (name === undefined) return;
+    const { added } = graph.addLink(sender.id, target.id, name);
     if (added) await changed();
   });
 
-  register('flowlinks.editMessage', async element => {
-    if (element?.kind !== 'message') return;
-    const message = graph.requireMessage(element.senderId, element.messageId);
-    const next = await vscode.window.showInputBox({ title: 'Message Label', value: message.label });
+  register('flowlinks.editLinkName', async element => {
+    if (element?.kind !== 'link') return;
+    const link = graph.requireLink(element.senderId, element.linkId);
+    const next = await vscode.window.showInputBox({ title: 'Action Name', value: link.name });
     if (next === undefined) return;
-    graph.editMessage(element.senderId, message.id, next);
+    graph.editLink(element.senderId, link.id, next);
     await changed();
   });
 
-  register('flowlinks.deleteMessage', async element => {
-    if (element?.kind !== 'message') return;
-    graph.deleteMessage(element.senderId, element.messageId);
+  register('flowlinks.deleteLink', async element => {
+    if (element?.kind !== 'link') return;
+    graph.deleteLink(element.senderId, element.linkId);
     await changed();
   });
 
   register('flowlinks.clearWorkspaceData', async () => {
     const choice = await vscode.window.showWarningMessage(
-      'Delete all FlowLinks groups, nodes, notes, and message links in this workspace?',
+      'Delete all FlowLinks groups, nodes, notes, and links in this workspace?',
       { modal: true, detail: 'This cannot be undone. Source files will not be changed.' },
       'Delete All'
     );
@@ -450,8 +439,7 @@ async function activate(context) {
       provider.graph = empty;
       decorations.graph = empty;
       try {
-        if (store) await store.save(empty.snapshot());
-        else await context.workspaceState.update(STORAGE_KEY, undefined);
+        await store.save(empty.snapshot());
       } catch (error) {
         graph = previous;
         provider.graph = previous;
@@ -484,7 +472,6 @@ async function activate(context) {
     vscode.window.onDidChangeActiveTextEditor(editor => decorations.updateEditor(editor))
   );
   decorations.updateVisible();
-  if (graph.migrated && !store) persistence.schedule();
 }
 
 async function deactivate() {

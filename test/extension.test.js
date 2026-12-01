@@ -1,12 +1,18 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const Module = require('node:module');
+const fsSync = require('node:fs');
 const path = require('node:path');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const { pathToFileURL, fileURLToPath } = require('node:url');
 const { ReadingGraph } = require('../src/graph');
 const { WorkspaceStore } = require('../src/workspace-store');
+
+const temporaryRoots = [];
+process.on('exit', () => {
+  for (const root of temporaryRoots) fsSync.rmSync(root, { recursive: true, force: true });
+});
 
 class Position {
   constructor(line, character) { this.line = line; this.character = character; }
@@ -39,6 +45,10 @@ class MarkdownString {
 }
 
 function mockHost(source, root) {
+  if (!root) {
+    root = fsSync.mkdtempSync(path.join(os.tmpdir(), 'flowlinks-extension-'));
+    temporaryRoots.push(root);
+  }
   const handlers = new Map();
   const callbacks = {};
   const saved = new Map();
@@ -152,8 +162,18 @@ function mockHost(source, root) {
       },
     },
   };
-  return { mock, context, handlers, callbacks, saved, prompts, informationMessages, infoReplies,
+  return { root, mock, context, handlers, callbacks, saved, prompts, informationMessages, infoReplies,
     quickPickReplies, reveals, expanded, errors, confirmations, progressControl, editor, document };
+}
+
+function readSnapshot(host) {
+  const store = new WorkspaceStore(host.mock, host.mock.workspace.workspaceFolders[0]);
+  return store.decode(fsSync.readFileSync(store.file, 'utf8'));
+}
+
+async function seedGraph(host, graph) {
+  const store = new WorkspaceStore(host.mock, host.mock.workspace.workspaceFolders[0]);
+  await store.save(graph.snapshot());
 }
 
 function cursor(editor, needle) {
@@ -197,7 +217,7 @@ test('extension workflow captures, reparents, links, navigates, tracks and persi
   cursor(host.editor, 'receive(');
   await run('addNode');
 
-  const snapshot = () => host.saved.get('flowlinks.state.v1');
+  const snapshot = () => readSnapshot(host);
   let graph = new ReadingGraph(snapshot());
   assert.deepEqual(graph.nodes().map(node => node.name), ['entry', 'send', 'receive']);
   assert.deepEqual(graph.groups().map(group => group.name), ['Request path', 'Worker path']);
@@ -223,7 +243,7 @@ test('extension workflow captures, reparents, links, navigates, tracks and persi
   assert.ok(host.reveals.slice(beforeDrag).some(row => row.element.nodeId === send.id));
 
   host.prompts.push('first\\nsecond');
-  await run('editNodeNote', provider.nodeElement(send.id));
+  await run('editNote', provider.nodeElement(send.id));
   graph = new ReadingGraph(snapshot());
   assert.equal(graph.get(send.id).parentId, entry.id);
   assert.equal(graph.get(send.id).name, 'send_async');
@@ -234,11 +254,20 @@ test('extension workflow captures, reparents, links, navigates, tracks and persi
   assert.equal(provider.getTreeItem(provider.nodeElement(send.id)).description, 'first second');
 
   host.prompts.push('JobReady');
-  await run('addMessage', provider.nodeElement(send.id));
+  await run('linkToNode', provider.nodeElement(send.id));
   graph = new ReadingGraph(snapshot());
-  assert.equal(graph.get(send.id).messages[0].targetId, receive.id);
+  assert.equal(graph.getLink(graph.get(send.id).links[0]).targetId, receive.id);
   assert.equal(graph.get(receive.id).groupId, workerGroup.id);
   const leaf = provider.getChildren(provider.nodeElement(send.id))[0];
+  host.prompts.push('group note');
+  await run('editNote', provider.groupElement(requestGroup.id));
+  host.prompts.push('async\\noperation');
+  await run('editNote', leaf);
+  graph = new ReadingGraph(snapshot());
+  assert.equal(graph.getGroup(requestGroup.id).note, 'group note');
+  assert.equal(graph.getLink(leaf.linkId).note, 'async\noperation');
+  assert.equal(provider.getTreeItem(provider.groupElement(requestGroup.id)).description, 'group note');
+  assert.equal(provider.getTreeItem(leaf).description, 'async operation');
   const command = provider.getTreeItem(leaf).command;
   await run('revealReceiver', ...command.arguments);
   assert.equal(host.reveals.at(-1).element.nodeId, receive.id);
@@ -267,32 +296,33 @@ test('extension workflow captures, reparents, links, navigates, tracks and persi
   graph = provider.graph;
   assert.equal(graph.get(send.id).line, 0);
   assert.equal(graph.get(send.id).note, 'first\nsecond');
-  assert.equal(graph.get(send.id).messages.length, 1);
+  assert.equal(graph.get(send.id).links.length, 1);
 
   await run('deleteNode');
   graph = new ReadingGraph(snapshot());
   assert.equal(graph.get(receive.id), undefined);
   assert.equal(graph.get(send.id).parentId, entry.id);
   assert.equal(graph.get(send.id).note, 'first\nsecond');
-  assert.deepEqual(graph.get(send.id).messages, []);
+  assert.deepEqual(graph.get(send.id).links, []);
   host.confirmations.push(undefined);
   await run('clearWorkspaceData');
   assert.equal(new ReadingGraph(snapshot()).nodes().length, 3);
-  const update = host.context.workspaceState.update;
-  host.context.workspaceState.update = async (key, value) => {
-    if (value === undefined) throw new Error('storage unavailable');
-    return update(key, value);
-  };
-  host.confirmations.push('Delete All');
-  await run('clearWorkspaceData');
-  assert.equal(new ReadingGraph(snapshot()).nodes().length, 3);
-  assert.equal(provider.getChildren().length, 2);
-  assert.equal(host.editor.marks.length, 3);
-  assert.match(host.errors.at(-1), /storage unavailable/);
-  host.context.workspaceState.update = update;
+  const save = WorkspaceStore.prototype.save;
+  WorkspaceStore.prototype.save = async () => { throw new Error('storage unavailable'); };
+  try {
+    host.confirmations.push('Delete All');
+    await run('clearWorkspaceData');
+    assert.equal(new ReadingGraph(snapshot()).nodes().length, 3);
+    assert.equal(provider.getChildren().length, 2);
+    assert.equal(host.editor.marks.length, 3);
+    assert.match(host.errors.at(-1), /storage unavailable/);
+  } finally {
+    WorkspaceStore.prototype.save = save;
+  }
   host.confirmations.push('Delete All');
   await run('clearWorkspaceData');
   assert.equal(host.saved.has('flowlinks.state.v1'), false);
+  assert.equal(new ReadingGraph(snapshot()).groups().length, 0);
   assert.deepEqual(host.saved.get('sourceReadingGraph.state.v1'), previousIdData);
   assert.deepEqual(provider.getChildren(), []);
   assert.equal(host.editor.marks.length, 0);
@@ -306,13 +336,13 @@ test('extension workflow captures, reparents, links, navigates, tracks and persi
   await extension.deactivate();
 });
 
-test('separate VS Code environments share, migrate, and refresh one workspace', async t => {
+test('separate VS Code environments share and refresh one workspace', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'flowlinks-extension-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const first = mockHost('fn entry() {}', root);
   const original = new ReadingGraph();
-  original.addGroup('Migrated');
-  first.saved.set('flowlinks.state.v1', original.snapshot());
+  original.addGroup('Shared path');
+  await seedGraph(first, original);
   const extensionA = loadExtension(first);
   await extensionA.activate(first.context);
   const file = path.join(root, '.vscode', 'flowlinks.json');
@@ -325,7 +355,7 @@ test('separate VS Code environments share, migrate, and refresh one workspace', 
   await extensionB.activate(second.context);
   const provider = second.mock.treeView.options.treeDataProvider;
   assert.equal(provider.graph.nodes().length, 1);
-  assert.equal(provider.graph.groups()[0].name, 'Migrated');
+  assert.equal(provider.graph.groups()[0].name, 'Shared path');
 
   first.prompts.push('Shared');
   await first.handlers.get('flowlinks.createGroup')();
@@ -333,7 +363,7 @@ test('separate VS Code environments share, migrate, and refresh one workspace', 
   for (let i = 0; i < 100 && provider.graph.groups().length !== 2; i++) {
     await new Promise(resolve => setTimeout(resolve, 10));
   }
-  assert.deepEqual(provider.graph.groups().map(group => group.name), ['Migrated', 'Shared']);
+  assert.deepEqual(provider.graph.groups().map(group => group.name), ['Shared path', 'Shared']);
   cursor(second.editor, 'entry(');
   await second.handlers.get('flowlinks.addNode')();
   const sharedStore = new WorkspaceStore(second.mock, second.mock.workspace.workspaceFolders[0]);
@@ -375,7 +405,7 @@ test('a delayed edit from another window becomes the last shared write', async t
   await pending;
 
   const shared = JSON.parse(await fs.readFile(path.join(root, '.vscode', 'flowlinks.json'), 'utf8'));
-  assert.deepEqual(shared.graph.groupOrder.map(id => shared.graph.groups[id].name), ['Base', 'Stale']);
+  assert.deepEqual(shared.graph.groupOrder.map(id => shared.graph.elements[id].name), ['Base', 'Stale']);
   assert.deepEqual(second.mock.treeView.options.treeDataProvider.graph.groups().map(group => group.name), ['Base', 'Stale']);
   first.callbacks.file();
   const provider = first.mock.treeView.options.treeDataProvider;
@@ -391,7 +421,7 @@ test('a delayed edit from another window becomes the last shared write', async t
   await extensionB.deactivate();
 });
 
-test('an environment with separate old data backs it up before using the shared file', async t => {
+test('workspaceState is ignored when loading the shared file', async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'flowlinks-legacy-'));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const first = mockHost('fn entry() {}', root);
@@ -408,39 +438,35 @@ test('an environment with separate old data backs it up before using the shared 
   await extensionB.activate(second.context);
   const provider = second.mock.treeView.options.treeDataProvider;
   assert.deepEqual(provider.graph.groups().map(group => group.name), ['Shared']);
-  assert.equal(second.saved.has('flowlinks.state.v1'), false);
+  assert.equal(second.saved.has('flowlinks.state.v1'), true);
   const backups = (await fs.readdir(path.join(root, '.vscode'))).filter(name => name.startsWith('flowlinks.legacy-'));
-  assert.equal(backups.length, 1);
-  const backup = JSON.parse(await fs.readFile(path.join(root, '.vscode', backups[0]), 'utf8'));
-  assert.equal(backup.graph.groups[backup.graph.groupOrder[0]].name, 'Old environment');
+  assert.equal(backups.length, 0);
   await extensionA.deactivate();
   await extensionB.deactivate();
 });
 
-test('activation upgrades legacy group titles and flushes them on deactivate', async () => {
+test('old workspace files require explicit migration and are left unchanged', async () => {
   const host = mockHost('fn entry() {}');
-  const graph = new ReadingGraph();
-  const group = graph.addGroup('Temporary');
-  const root = graph.addNode({ uri: host.document.uri.toString(), line: 0, character: 3, name: 'entry', groupId: group.id }).node;
-  const legacy = { version: 1, nodes: graph.snapshot().nodes, roots: [root.id] };
-  legacy.nodes[root.id].parentId = null;
-  delete legacy.nodes[root.id].groupId;
-  legacy.nodes[root.id].flowLabel = 'Request path';
-  host.saved.set('flowlinks.state.v1', legacy);
+  const file = path.join(host.root, '.vscode', 'flowlinks.json');
+  const raw = JSON.stringify({ format: 'flowlinks-workspace-v1', graph: { version: 2, nodes: {}, groups: {}, groupOrder: [], activeGroupId: null } });
+  await fs.mkdir(path.dirname(file));
+  await fs.writeFile(file, raw);
   const extension = loadExtension(host);
-
   await extension.activate(host.context);
-  const provider = host.mock.treeView.options.treeDataProvider;
-  const rootGroup = provider.getChildren()[0];
-  assert.equal(provider.getTreeItem(rootGroup).label, 'Request path');
-  assert.equal(provider.getChildren(rootGroup)[0].nodeId, root.id);
-  await extension.deactivate();
-  assert.equal(host.saved.get('flowlinks.state.v1').version, 2);
-  assert.equal(host.saved.get('flowlinks.state.v1').nodes[root.id].name, 'entry');
-  assert.equal(Object.hasOwn(host.saved.get('flowlinks.state.v1').nodes[root.id], 'flowLabel'), false);
+  assert.match(host.errors[0], /could not load/);
+  assert.equal(host.mock.treeView, undefined);
+  assert.equal(await fs.readFile(file, 'utf8'), raw);
 });
 
-test('deleting a group confirms first, then clears bookmarks and cross-group messages', async () => {
+test('unsupported workspaces do not silently fall back to workspaceState', async () => {
+  const host = mockHost('fn entry() {}');
+  host.mock.workspace.workspaceFolders = [];
+  await loadExtension(host).activate(host.context);
+  assert.match(host.errors[0], /single local folder/);
+  assert.equal(host.handlers.size, 0);
+});
+
+test('deleting a group confirms first, then clears bookmarks and cross-group links', async () => {
   const host = mockHost('fn entry() {}\nfn receive() {}');
   const extension = loadExtension(host);
   await extension.activate(host.context);
@@ -454,11 +480,11 @@ test('deleting a group confirms first, then clears bookmarks and cross-group mes
   cursor(host.editor, 'receive(');
   await run('addNode');
   const provider = host.mock.treeView.options.treeDataProvider;
-  let graph = new ReadingGraph(host.saved.get('flowlinks.state.v1'));
+  let graph = new ReadingGraph(readSnapshot(host));
   const [first, second] = graph.groups();
   const [sender, receiver] = graph.nodes();
   host.prompts.push('Ready');
-  await run('addMessage', provider.nodeElement(sender.id));
+  await run('linkToNode', provider.nodeElement(sender.id));
 
   host.confirmations.push(undefined);
   await run('deleteGroup', provider.groupElement(second.id));
@@ -466,9 +492,9 @@ test('deleting a group confirms first, then clears bookmarks and cross-group mes
   assert.equal(host.editor.marks.length, 2);
   host.confirmations.push('Delete Group');
   await run('deleteGroup', provider.groupElement(second.id));
-  graph = new ReadingGraph(host.saved.get('flowlinks.state.v1'));
+  graph = new ReadingGraph(readSnapshot(host));
   assert.equal(graph.get(receiver.id), undefined);
-  assert.equal(graph.get(sender.id).messages.length, 0);
+  assert.equal(graph.get(sender.id).links.length, 0);
   assert.deepEqual(graph.groups().map(group => group.id), [first.id]);
   assert.equal(graph.data.activeGroupId, first.id);
   assert.equal(host.editor.marks.length, 1);
@@ -490,7 +516,7 @@ test('expand all yields to cancellation on a deep tree', async () => {
     if (i > 0) graph.moveOnto(node.id, parentId);
     parentId = node.id;
   }
-  host.saved.set('flowlinks.state.v1', graph.snapshot());
+  await seedGraph(host, graph);
   const extension = loadExtension(host);
   await extension.activate(host.context);
   host.progressControl.cancelAfter = host.reveals.length + 10;
@@ -537,34 +563,34 @@ test('sibling arrows reorder without reparenting while drag expands the new pare
   await extension.deactivate();
 });
 
-test('deleting a message row removes only that link and preserves both bookmarks', async () => {
+test('deleting a link row preserves both bookmarks', async () => {
+  const host = mockHost('a\nb\nc');
   const graph = new ReadingGraph();
   const group = graph.addGroup('Path');
   const [a, b, c] = ['a', 'b', 'c'].map((name, line) => graph.addNode({
-    uri: 'file:///test/main.rs', line, character: 0, name, groupId: group.id,
+    uri: host.document.uri.toString(), line, character: 0, name, groupId: group.id,
   }).node);
   graph.moveOnto(b.id, a.id);
   graph.setNote(b.id, 'important');
-  const first = graph.addMessage(b.id, c.id, 'Ready').message;
-  const second = graph.addMessage(b.id, c.id, 'Retry').message;
-  const host = mockHost('a\nb\nc');
-  host.saved.set('flowlinks.state.v1', graph.snapshot());
+  const first = graph.addLink(b.id, c.id, 'Ready').link;
+  const second = graph.addLink(b.id, c.id, 'Retry').link;
+  await seedGraph(host, graph);
   const extension = loadExtension(host);
   await extension.activate(host.context);
   const provider = host.mock.treeView.options.treeDataProvider;
   const row = provider.getChildren(provider.nodeElement(b.id))[0];
-  assert.equal(provider.getTreeItem(row).contextValue, 'graphMessage');
-  assert.equal(row.messageId, first.id);
-  await host.handlers.get('flowlinks.deleteMessage')(row);
+  assert.equal(provider.getTreeItem(row).contextValue, 'graphLink');
+  assert.equal(row.linkId, first.id);
+  await host.handlers.get('flowlinks.deleteLink')(row);
 
-  const saved = new ReadingGraph(host.saved.get('flowlinks.state.v1'));
+  const saved = new ReadingGraph(readSnapshot(host));
   assert.deepEqual(saved.getGroup(group.id).children, [a.id, c.id]);
   assert.deepEqual(saved.get(a.id).children, [b.id]);
   assert.equal(saved.get(b.id).parentId, a.id);
   assert.ok(saved.get(c.id));
   assert.equal(saved.get(b.id).note, 'important');
-  assert.deepEqual(saved.get(b.id).messages, [second]);
-  assert.deepEqual(provider.getChildren(provider.nodeElement(b.id)).filter(item => item.kind === 'message').map(item => item.messageId), [second.id]);
+  assert.deepEqual(saved.get(b.id).links, [second.id]);
+  assert.deepEqual(provider.getChildren(provider.nodeElement(b.id)).filter(item => item.kind === 'link').map(item => item.linkId), [second.id]);
   saved.validate();
   await extension.deactivate();
 });
