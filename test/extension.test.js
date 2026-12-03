@@ -61,6 +61,7 @@ function mockHost(source, root) {
   const errors = [];
   const confirmations = [];
   const progressControl = { cancelAfter: Infinity, started: 0 };
+  const contextValues = new Map();
   const sourcePath = root ? path.join(root, 'main.rs') : '/test/main.rs';
   const uri = {
     scheme: 'file', fsPath: sourcePath, path: sourcePath,
@@ -104,6 +105,7 @@ function mockHost(source, root) {
       asRelativePath: resource => resource.fsPath,
       openTextDocument: async () => document,
       onDidChangeTextDocument: listener => { callbacks.edit = listener; return { dispose() {} }; },
+      onDidChangeWorkspaceFolders: listener => { callbacks.workspaceFolders = listener; return { dispose() {} }; },
       createFileSystemWatcher: () => ({
         onDidCreate: listener => { callbacks.file = listener; return { dispose() {} }; },
         onDidChange: listener => { callbacks.file = listener; return { dispose() {} }; },
@@ -145,10 +147,14 @@ function mockHost(source, root) {
       },
       onDidChangeVisibleTextEditors: () => ({ dispose() {} }),
       onDidChangeActiveTextEditor: () => ({ dispose() {} }),
+      onDidChangeTextEditorSelection: listener => { callbacks.selection = listener; return { dispose() {} }; },
     },
     commands: {
       registerCommand: (id, handler) => { handlers.set(id, handler); return { dispose() {} }; },
-      executeCommand: async () => [],
+      executeCommand: async (command, ...args) => {
+        if (command === 'setContext') contextValues.set(args[0], args[1]);
+        return [];
+      },
     },
   };
   const context = {
@@ -162,7 +168,7 @@ function mockHost(source, root) {
       },
     },
   };
-  return { root, mock, context, handlers, callbacks, saved, prompts, informationMessages, infoReplies,
+  return { root, mock, context, handlers, callbacks, contextValues, saved, prompts, informationMessages, infoReplies,
     quickPickReplies, reveals, expanded, errors, confirmations, progressControl, editor, document };
 }
 
@@ -193,6 +199,14 @@ function loadExtension(host) {
   } finally {
     Module._load = original;
   }
+}
+
+async function waitFor(assertion) {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    if (assertion()) return;
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.ok(assertion());
 }
 
 test('extension workflow captures, reparents, links, navigates, tracks and persists', async () => {
@@ -273,6 +287,18 @@ test('extension workflow captures, reparents, links, navigates, tracks and persi
   assert.equal(host.reveals.at(-1).element.nodeId, receive.id);
   await run('jumpToNode', receive.id);
   assert.equal(host.editor.selection.start.line, 1);
+
+  const beforeCursorReveal = host.reveals.length;
+  cursor(host.editor, 'receive(');
+  host.callbacks.selection({ textEditor: host.editor, selections: [host.editor.selection] });
+  assert.equal(host.reveals.at(-1).element.nodeId, receive.id);
+  assert.equal(host.reveals.at(-1).details.select, true);
+  assert.notEqual(host.reveals.at(-1).details.focus, true);
+  host.callbacks.selection({ textEditor: host.editor, selections: [host.editor.selection] });
+  assert.equal(host.reveals.length, beforeCursorReveal + 1);
+  host.editor.selection = new Selection(new Position(99, 0));
+  host.callbacks.selection({ textEditor: host.editor, selections: [host.editor.selection] });
+  assert.equal(host.reveals.length, beforeCursorReveal + 1);
 
   await run('expandAll');
   assert.ok(host.reveals.some(row => row.element.kind === 'group' && row.details.expand === true));
@@ -461,9 +487,21 @@ test('old workspace files require explicit migration and are left unchanged', as
 test('unsupported workspaces do not silently fall back to workspaceState', async () => {
   const host = mockHost('fn entry() {}');
   host.mock.workspace.workspaceFolders = [];
-  await loadExtension(host).activate(host.context);
-  assert.match(host.errors[0], /single local folder/);
+  const extension = loadExtension(host);
+  await extension.activate(host.context);
+  assert.deepEqual(host.errors, []);
   assert.equal(host.handlers.size, 0);
+  assert.equal(host.contextValues.get('flowlinks.workspaceReady'), false);
+  assert.equal(host.mock.treeView, undefined);
+
+  host.mock.workspace.workspaceFolders = [{ uri: { scheme: 'file', fsPath: host.root } }];
+  host.callbacks.workspaceFolders();
+  await waitFor(() => host.handlers.has('flowlinks.createGroup'));
+  assert.deepEqual(host.errors, []);
+  assert.equal(host.contextValues.get('flowlinks.workspaceReady'), true);
+  assert.ok(host.handlers.has('flowlinks.createGroup'));
+  assert.ok(host.mock.treeView);
+  await extension.deactivate();
 });
 
 test('deleting a group confirms first, then clears bookmarks and cross-group links', async () => {

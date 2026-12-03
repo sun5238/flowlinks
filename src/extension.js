@@ -52,18 +52,13 @@ async function resolveStaticName(namer, document, point) {
   }
 }
 
-async function activate(context) {
+async function startWorkspaceSession(store, context) {
   let graph;
-  const store = WorkspaceStore.forWorkspace(vscode);
-  if (!store) {
-    await vscode.window.showErrorMessage('FlowLinks requires a single local folder to store its data.');
-    return;
-  }
   try {
     graph = new ReadingGraph(await store.load());
   } catch (error) {
     await vscode.window.showErrorMessage(`FlowLinks could not load its saved data; nothing was changed: ${error.message}`);
-    return;
+    return false;
   }
 
   const namer = new NodeNamer();
@@ -138,6 +133,25 @@ async function activate(context) {
   async function focusNode(id) {
     if (!graph.get(id)) return;
     await view.reveal(provider.nodeElement(id), { select: true, focus: true });
+  }
+
+  let lastCursorLineKey;
+  let lastCursorNodeId;
+  function selectNodeAtCursor(event) {
+    if (clearing) return;
+    const selection = event.selections?.at(-1);
+    const line = selection?.active?.line;
+    const uri = event.textEditor?.document?.uri?.toString();
+    if (typeof line !== 'number' || !uri) return;
+
+    const node = graph.nodeAtLine(uri, line);
+    const lineKey = `${uri}:${line}`;
+    if (lineKey === lastCursorLineKey && node?.id === lastCursorNodeId) return;
+    lastCursorLineKey = lineKey;
+    lastCursorNodeId = node?.id;
+    if (!node) return;
+
+    void view.reveal(provider.nodeElement(node.id), { select: true }).catch(() => {});
   }
 
   async function revealAfterMove(id) {
@@ -469,9 +483,64 @@ async function activate(context) {
       }
     }),
     vscode.window.onDidChangeVisibleTextEditors(() => decorations.updateVisible()),
-    vscode.window.onDidChangeActiveTextEditor(editor => decorations.updateEditor(editor))
+    vscode.window.onDidChangeActiveTextEditor(editor => decorations.updateEditor(editor)),
+    vscode.window.onDidChangeTextEditorSelection(selectNodeAtCursor)
   );
   decorations.updateVisible();
+  return true;
+}
+
+async function activate(context) {
+  let session;
+  let restart = Promise.resolve();
+
+  async function setWorkspaceReady(value) {
+    await vscode.commands.executeCommand('setContext', 'flowlinks.workspaceReady', value);
+  }
+
+  async function stopSession() {
+    if (!session) return;
+    const disposables = session;
+    session = undefined;
+    if (persistence) await persistence.flush();
+    for (const disposable of disposables) disposable.dispose();
+  }
+
+  async function startSession() {
+    const store = WorkspaceStore.forWorkspace(vscode);
+    if (!store) {
+      await setWorkspaceReady(false);
+      return;
+    }
+
+    const subscriptions = [];
+    session = subscriptions;
+    try {
+      const ready = await startWorkspaceSession(store, { extensionPath: context.extensionPath, subscriptions });
+      await setWorkspaceReady(ready);
+    } catch (error) {
+      session = undefined;
+      for (const disposable of subscriptions) disposable.dispose();
+      await setWorkspaceReady(false);
+      await vscode.window.showErrorMessage(`FlowLinks could not start for this workspace: ${error.message}`);
+    }
+  }
+
+  async function restartSession() {
+    restart = restart.catch(() => {}).then(async () => {
+      await stopSession();
+      await startSession();
+    });
+    await restart;
+  }
+
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      void restartSession().catch(error => vscode.window.showErrorMessage(`FlowLinks could not switch workspaces: ${error.message}`));
+    }),
+    { dispose() { if (session) for (const disposable of session) disposable.dispose(); } }
+  );
+  await restartSession();
 }
 
 async function deactivate() {

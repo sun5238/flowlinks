@@ -133,6 +133,23 @@ class ReadingGraph {
     return this.byUri.has(uri) ? [...this.byUri.get(uri)] : [];
   }
 
+  nodeAtLine(uri, line) {
+    const nodes = this.byUri.get(uri);
+    if (!nodes) return undefined;
+
+    let activeGroupNode;
+    let firstNode;
+    for (const node of nodes) {
+      if (node.line !== line) continue;
+      firstNode ??= node;
+      if (node.groupId === this.data.activeGroupId) {
+        activeGroupNode = node;
+        break;
+      }
+    }
+    return activeGroupNode || firstNode;
+  }
+
   hasNodesInUri(uri) {
     return this.byUri.has(uri);
   }

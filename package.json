@@ -36,6 +36,13 @@
         }
       ]
     },
+    "viewsWelcome": [
+      {
+        "view": "flowlinks.tree",
+        "contents": "Open a local folder to use FlowLinks.\n[Open Folder](command:workbench.action.files.openFileFolder)",
+        "when": "!flowlinks.workspaceReady"
+      }
+    ],
     "commands": [
       { "command": "flowlinks.createGroup", "category": "FlowLinks", "title": "Create Group", "icon": "$(new-folder)" },
       { "command": "flowlinks.selectGroup", "category": "FlowLinks", "title": "Switch Active Group", "icon": "$(list-selection)" },
@@ -58,6 +65,10 @@
     ],
     "menus": {
       "commandPalette": [
+        { "command": "flowlinks.createGroup", "when": "flowlinks.workspaceReady" },
+        { "command": "flowlinks.selectGroup", "when": "flowlinks.workspaceReady" },
+        { "command": "flowlinks.addNode", "when": "flowlinks.workspaceReady" },
+        { "command": "flowlinks.expandAll", "when": "flowlinks.workspaceReady" },
         { "command": "flowlinks.editNodeName", "when": "false" },
         { "command": "flowlinks.editNote", "when": "false" },
         { "command": "flowlinks.renameGroup", "when": "false" },
@@ -72,14 +83,14 @@
         { "command": "flowlinks.revealReceiver", "when": "false" }
       ],
       "editor/context": [
-        { "command": "flowlinks.addNode", "group": "navigation@10" }
+        { "command": "flowlinks.addNode", "group": "navigation@10", "when": "flowlinks.workspaceReady" }
       ],
       "view/title": [
-        { "command": "flowlinks.createGroup", "group": "navigation@1", "when": "view == flowlinks.tree" },
-        { "command": "flowlinks.selectGroup", "group": "navigation@2", "when": "view == flowlinks.tree" },
-        { "command": "flowlinks.addNode", "group": "navigation@3", "when": "view == flowlinks.tree" },
-        { "command": "flowlinks.expandAll", "group": "navigation@4", "when": "view == flowlinks.tree" },
-        { "command": "flowlinks.clearWorkspaceData", "group": "2_manage@1", "when": "view == flowlinks.tree" }
+        { "command": "flowlinks.createGroup", "group": "navigation@1", "when": "view == flowlinks.tree && flowlinks.workspaceReady" },
+        { "command": "flowlinks.selectGroup", "group": "navigation@2", "when": "view == flowlinks.tree && flowlinks.workspaceReady" },
+        { "command": "flowlinks.addNode", "group": "navigation@3", "when": "view == flowlinks.tree && flowlinks.workspaceReady" },
+        { "command": "flowlinks.expandAll", "group": "navigation@4", "when": "view == flowlinks.tree && flowlinks.workspaceReady" },
+        { "command": "flowlinks.clearWorkspaceData", "group": "2_manage@1", "when": "view == flowlinks.tree && flowlinks.workspaceReady" }
       ],
       "view/item/context": [
         { "command": "flowlinks.setActiveGroup", "group": "inline@1", "when": "view == flowlinks.tree && viewItem =~ /inactiveGroup/" },
